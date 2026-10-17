@@ -8,7 +8,7 @@ are invisible until they fail.
 ## Before the first publish
 
 1. ~~**Create the public repository and push.**~~ Done:
-   https://github.com/HS0055/age-protocol. Both manifests carry `repository`,
+   https://github.com/HS0055/AGEPROTOCOL. Both manifests carry `repository`,
    `homepage`, and `bugs`, which npm provenance requires.
 
 2. **Claim the npm scope** `@ageprotocol`. Both packages already carry

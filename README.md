@@ -11,8 +11,8 @@ happened, that anyone can verify without asking us.
 Nothing to install and no account:
 
 ```
-curl -sO https://raw.githubusercontent.com/HS0055/age-protocol/main/docs/protocol/receipt.json
-curl -sO https://raw.githubusercontent.com/HS0055/age-protocol/main/docs/protocol/age-jwks.json
+curl -sO https://raw.githubusercontent.com/HS0055/AGEPROTOCOL/main/docs/protocol/receipt.json
+curl -sO https://raw.githubusercontent.com/HS0055/AGEPROTOCOL/main/docs/protocol/age-jwks.json
 npx @ageprotocol/cli verify receipt.json --jwks age-jwks.json
 ```
 

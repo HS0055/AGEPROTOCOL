@@ -5,12 +5,12 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/HS0055/age-protocol.git",
+    "url": "git+https://github.com/HS0055/AGEPROTOCOL.git",
     "directory": "packages/receipts"
   },
-  "homepage": "https://github.com/HS0055/age-protocol#readme",
+  "homepage": "https://github.com/HS0055/AGEPROTOCOL#readme",
   "bugs": {
-    "url": "https://github.com/HS0055/age-protocol/issues"
+    "url": "https://github.com/HS0055/AGEPROTOCOL/issues"
   },
   "type": "module",
   "exports": {
