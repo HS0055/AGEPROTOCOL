@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { verifyReceipt, agentIdOf } from '@ageprotocol/receipts';
@@ -264,20 +264,34 @@ test('argument errors are reported, and --task is required', () => {
 
 test('two emissions of the same commit differ only where they should', async () => {
   const dir = home();
+  // The same key with an empty history, so the only thing that could differ
+  // between this home and dir is something the receipt invented.
+  const twin = mkdtempSync(join(tmpdir(), 'agectl-twin-'));
+  copyFileSync(join(dir, 'identity.json'), join(twin, 'identity.json'));
   try {
     const first = harness();
     await runEmit(['--task', 'Same task', '--out', 'a.json'], dir, first.io);
-    const second = harness();
-    await runEmit(['--task', 'Same task', '--out', 'b.json'], dir, second.io);
+    const fresh = harness();
+    await runEmit(['--task', 'Same task', '--out', 'b.json'], twin, fresh.io);
     const a = JSON.parse(first.files['a.json'] as string);
-    const b = JSON.parse(second.files['b.json'] as string);
+    const b = JSON.parse(fresh.files['b.json'] as string);
     // Ed25519 is deterministic and the clock is stubbed, so the same facts
-    // give the same receipt. Anything that varied would be a fact the
-    // receipt invented.
+    // and the same history give the same receipt.
     assert.equal(a.id, b.id);
     assert.deepEqual(a, b);
+
+    // In one history the second receipt is a second event: it differs from
+    // the first by the link to it and by nothing else.
+    const again = harness();
+    await runEmit(['--task', 'Same task', '--out', 'c.json'], dir, again.io);
+    const c = JSON.parse(again.files['c.json'] as string);
+    assert.deepEqual(c.inputs, [{ kind: 'previous_receipt', digest: a.id }]);
+    const rest = ({ id: _i, signatures: _s, inputs: _n, ...others }: Record<string, unknown>) => others;
+    assert.deepEqual(rest(c), rest(a));
+    assert.notEqual(c.id, a.id);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+    rmSync(twin, { recursive: true, force: true });
   }
 });
 

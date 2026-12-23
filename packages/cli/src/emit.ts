@@ -2,8 +2,9 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { agentSign, type Receipt, type ReceiptCore } from '@ageprotocol/receipts';
 import { publicJwkOf, readIdentity, type IdentityFile } from './identity.ts';
+import { NOTES_REF, PREVIOUS_RECEIPT, appendToChain, chainHead, withChainLock } from './chain.ts';
 
-export const EMIT_USAGE = 'usage: agectl emit --task <text> [--repo <path>] [--commit <ref>] [--prompt <text>] [--runtime <name>] [--out <file>]';
+export const EMIT_USAGE = 'usage: agectl emit --task <text> [--repo <path>] [--commit <ref>] [--prompt <text>] [--runtime <name>] [--out <file>] [--note]';
 
 // Everything an emitted receipt says about a commit comes from git. Nothing
 // here estimates, rounds, or fills in a plausible value: a receipt that
@@ -35,6 +36,8 @@ export interface EmitOptions {
   prompt?: string;
   runtime?: string;
   out?: string;
+  // Attach the receipt to the commit it describes, in refs/notes/age.
+  note?: boolean;
   json?: boolean;
 }
 
@@ -206,6 +209,7 @@ export function buildCore(
   options: EmitOptions,
   origin: string | undefined,
   now: Date,
+  previous?: string,
 ): ReceiptCore {
   const action: Record<string, unknown> = {
     type: 'git.commit',
@@ -225,9 +229,13 @@ export function buildCore(
   // carrying an empty list.
   if (facts.parents.length > 0) action.parents = facts.parents;
 
-  const inputs = options.prompt === undefined
-    ? []
-    : [{ kind: 'prompt', digest: digestOf(options.prompt) }];
+  // The same agent's previous receipt comes first, then the prompt. The
+  // first receipt an agent ever signs has no predecessor and says so by
+  // omission.
+  const inputs = [
+    ...(previous === undefined ? [] : [{ kind: PREVIOUS_RECEIPT, digest: previous }]),
+    ...(options.prompt === undefined ? [] : [{ kind: 'prompt', digest: digestOf(options.prompt) }]),
+  ];
 
   const environment: Record<string, unknown> = { runtime: options.runtime ?? defaultRuntime() };
 
@@ -244,11 +252,19 @@ export function buildCore(
   };
 }
 
-export async function emit(identity: IdentityFile, options: EmitOptions, io: EmitIo): Promise<Receipt> {
+export async function emit(identity: IdentityFile, options: EmitOptions, io: EmitIo, previous?: string): Promise<Receipt> {
   const facts = await commitFacts(io, options.repo, options.commit);
   const origin = await originOf(io, options.repo);
-  const core = buildCore(identity, facts, options, origin, io.now());
+  const core = buildCore(identity, facts, options, origin, io.now(), previous);
   return agentSign(core, identity.private_jwk);
+}
+
+// Appends rather than replaces, so receipts from other agents, or from an
+// earlier run, stay on the commit. Each receipt is one line; git puts a blank
+// line between appended entries and readers skip it.
+export async function attachNote(io: EmitIo, repo: string, receipt: Receipt): Promise<void> {
+  const commit = String((receipt.action as Record<string, unknown>).commit);
+  await io.git(['-C', repo, 'notes', `--ref=${NOTES_REF}`, 'append', '-m', JSON.stringify(receipt), commit]);
 }
 
 interface ParsedEmitArgs {
@@ -257,14 +273,16 @@ interface ParsedEmitArgs {
 }
 
 const FLAGS = new Set(['--task', '--repo', '--commit', '--prompt', '--runtime', '--out']);
+const SWITCHES = new Set(['--json', '--note']);
 
 export function parseEmitArgs(args: string[]): ParsedEmitArgs {
   const options: EmitOptions = { task: '', repo: '.', commit: 'HEAD' };
   const fail = (error: string): ParsedEmitArgs => ({ options, error });
   for (let i = 0; i < args.length; i += 1) {
     const flag = args[i] as string;
-    if (flag === '--json') {
-      options.json = true;
+    if (SWITCHES.has(flag)) {
+      if (flag === '--json') options.json = true;
+      else options.note = true;
       continue;
     }
     if (!FLAGS.has(flag)) return fail(`unknown argument: ${flag}`);
@@ -299,35 +317,67 @@ export async function runEmit(args: string[], home: string, io: EmitIo): Promise
     return 2;
   }
 
+  // Reading the head and recording the receipt happen under one lock, or two
+  // emits at once would both claim the same predecessor and fork the chain.
   let receipt: Receipt;
+  let previous: string | undefined;
+  const text = (value: Receipt) => `${JSON.stringify(value, null, 2)}\n`;
   try {
-    receipt = await emit(identity, options, io);
+    receipt = await withChainLock(home, async () => {
+      previous = chainHead(home, identity.id);
+      const signed = await emit(identity, options, io, previous);
+      // Recorded before it is delivered anywhere. If a delivery below fails,
+      // the receipt still exists in the agent's own history, and the next
+      // receipt still links to something the agent has a record of.
+      appendToChain(home, signed);
+      return signed;
+    });
   } catch (problem) {
     io.stderr(problem instanceof Error ? problem.message : String(problem));
     return 2;
   }
 
-  const text = `${JSON.stringify(receipt, null, 2)}\n`;
+  const commit = String((receipt.action as Record<string, unknown>).commit);
   if (options.out !== undefined) {
     try {
-      await io.writeFile(options.out, text);
+      await io.writeFile(options.out, text(receipt));
     } catch (problem) {
       io.stderr(`cannot write ${options.out}: ${problem instanceof Error ? problem.message : String(problem)}`);
+      io.stderr(`the receipt is signed and kept in this agent's log; agectl log --json shows it (${receipt.id})`);
       return 2;
     }
-    if (!options.json) {
-      io.stdout('Receipt emitted');
-      io.stdout(`  id      ${receipt.id}`);
-      io.stdout(`  agent   ${identity.id}`);
-      io.stdout(`  commit  ${String((receipt.action as Record<string, unknown>).commit).slice(0, 7)}`);
-      io.stdout(`  file    ${options.out}`);
-      io.stdout('');
-      io.stdout('It is unregistered, which is valid. Verify it with:');
-      io.stdout(`  agectl verify ${options.out} --repo ${options.repo}`);
+  }
+  if (options.note) {
+    try {
+      await attachNote(io, options.repo, receipt);
+    } catch (problem) {
+      io.stderr(`cannot attach the receipt to ${commit.slice(0, 7)}: ${problem instanceof Error ? problem.message : String(problem)}`);
+      io.stderr(`the receipt is signed and kept in this agent's log; agectl log --json shows it (${receipt.id})`);
+      return 2;
     }
+  }
+
+  if (options.out === undefined && !options.note) {
+    io.stdout(text(receipt).trimEnd());
     return 0;
   }
-  io.stdout(text.trimEnd());
+  if (options.json) return 0;
+
+  io.stdout('Receipt emitted');
+  io.stdout(`  id      ${receipt.id}`);
+  io.stdout(`  agent   ${identity.id}`);
+  io.stdout(`  commit  ${commit.slice(0, 7)}`);
+  io.stdout(`  follows ${previous ?? "nothing, this agent's first receipt"}`);
+  if (options.out !== undefined) io.stdout(`  file    ${options.out}`);
+  if (options.note) io.stdout(`  note    ${NOTES_REF} on ${commit.slice(0, 7)}`);
+  io.stdout('');
+  io.stdout('It is unregistered, which is valid. Verify it with:');
+  if (options.note) io.stdout(`  agectl verify --commit ${commit.slice(0, 7)} --repo ${options.repo}`);
+  else io.stdout(`  agectl verify ${options.out} --repo ${options.repo}`);
+  if (options.note) {
+    io.stdout('Notes travel only when pushed. Share it with:');
+    io.stdout(`  git push origin ${NOTES_REF}`);
+  }
   return 0;
 }
 
