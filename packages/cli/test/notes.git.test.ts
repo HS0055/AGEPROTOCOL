@@ -176,7 +176,9 @@ test('receipts travel with a push of refs/notes/age and arrive with a fetch', wh
   const clone = temp('agectl-clone-');
   const home = agent();
   try {
-    git(upstream, 'init', '-q', '--bare');
+    // Named, not left to init.defaultBranch: a runner that defaults to master
+    // would give the clone a HEAD pointing at a branch that does not exist.
+    git(upstream, 'init', '-q', '--bare', '-b', 'main');
     commit(work, 'a.txt', 'one\n', 'first');
     assert.equal((await emit(home, work, 'Real work')).code, 0);
     git(work, 'remote', 'add', 'origin', upstream);
