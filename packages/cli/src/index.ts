@@ -4,6 +4,8 @@ import { writeFile } from 'node:fs/promises';
 import { runVerify, VERIFY_USAGE } from './verify.ts';
 import { runIdentity, identityHome, IDENTITY_USAGE } from './identity.ts';
 import { runEmit, commitFacts, EMIT_USAGE, type CommitFacts } from './emit.ts';
+import { runLog, LOG_USAGE } from './log.ts';
+import { NOTES_REF } from './chain.ts';
 
 const USAGE = [
   'usage: agectl <command>',
@@ -12,10 +14,12 @@ const USAGE = [
   '  verify     verify an AGE receipt',
   '  identity   create or show the agent identity on this machine',
   '  emit       write a receipt for a commit this machine just made',
+  '  log        walk an agent\'s receipts in order, checking every link',
   '',
   VERIFY_USAGE,
   IDENTITY_USAGE,
   EMIT_USAGE,
+  LOG_USAGE,
 ].join('\n');
 
 function git(args: string[]): Promise<string> {
@@ -73,6 +77,21 @@ export async function main(argv: string[], env: Record<string, string | undefine
         return undefined;
       }
     },
+    gitResolve: async (repo: string, ref: string): Promise<string | undefined> => {
+      try {
+        return (await git(['-C', repo, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`])).trim();
+      } catch {
+        return undefined;
+      }
+    },
+    // No note is the common case, not an error: git exits non-zero for it.
+    gitNote: async (repo: string, commit: string): Promise<string | undefined> => {
+      try {
+        return await git(['-C', repo, 'notes', `--ref=${NOTES_REF}`, 'show', commit]);
+      } catch {
+        return undefined;
+      }
+    },
     stdout: (line: string) => console.log(line),
     stderr: (line: string) => console.error(line),
   };
@@ -89,6 +108,8 @@ export async function main(argv: string[], env: Record<string, string | undefine
         writeFile: (path: string, text: string) => writeFile(path, text, 'utf8'),
         now: () => new Date(),
       });
+    case 'log':
+      return runLog(rest, identityHome(env), { git, stdout: io.stdout, stderr: io.stderr });
     case undefined:
     case '--help':
     case '-h':

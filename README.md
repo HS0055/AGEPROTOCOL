@@ -132,8 +132,69 @@ Without `--repo` the counts are reported as unchecked, because saying so is the
 difference between reporting a claim and confirming it.
 
 An emitted receipt is unregistered until a registry countersigns it, which is
-valid: the registry check reads as skipped rather than failed. The open
-registry service is next.
+valid: the registry check reads as skipped rather than failed.
+
+## Put the receipt on the commit
+
+A receipt in a file nobody can find proves nothing to anyone. `--note` attaches
+it to the commit it describes, as a git note under `refs/notes/age`:
+
+```
+npx @ageprotocol/cli emit --task "Fix the login redirect" --note
+git push origin refs/notes/age
+```
+
+Anyone with the repository can then check the commit itself, with no file to
+pass around:
+
+```
+git fetch origin refs/notes/age:refs/notes/age
+npx @ageprotocol/cli verify --commit HEAD
+```
+
+```
+Commit 3f2a91c: 1 receipt in refs/notes/age
+
+✓ Receipt integrity      sha256:1653dbcc…
+✓ Agent signature        age:agent:-giWKDC6…
+✓ Agent identity         key thumbprint matches id
+- Registry signature     absent, unregistered receipt
+✓ Commit binding         3f2a91c in ., 1 files confirmed
+✓ Attached to            3f2a91c, the commit it describes
+- Previous receipt       follows sha256:9f00ab12…, not walked here
+
+VERIFIED
+```
+
+A commit can carry several receipts, from several agents, and every line of
+its note is answered for: one that is not a receipt fails the commit rather
+than being skipped. A genuine receipt copied onto a different commit fails as
+well, even though everything it says is true, because it is not about the
+commit it sits on. A plain `git clone` does not bring notes, which is why the
+fetch comes first; without it, `verify` says so.
+
+## Follow an agent's history
+
+Each receipt names the same agent's previous receipt, so an agent's receipts
+form a chain rather than a pile:
+
+```
+npx @ageprotocol/cli log
+npx @ageprotocol/cli log --repo .
+```
+
+`log` walks the agent's own history, which `emit` keeps beside the identity in
+`~/.agectl/receipts.jsonl`, and reports any gap, fork, loop or receipt that no
+longer verifies. With `--repo` it walks every agent that left receipts in a
+repository; there, a link to a receipt made in another repository is expected
+and reported, not failed. Emits are serialised by a lock, so an honest agent
+never forks its own chain.
+
+The link is an ordinary input, `{ "kind": "previous_receipt", "digest": "<id>" }`,
+which v0.1 already allows, so a chained receipt verifies unchanged with any
+v0.1 verifier, including the Python one. `log` checks signatures and links;
+`verify --commit` checks what each receipt claims. `docs/conventions.md` states
+both conventions precisely.
 
 ## Don't trust AGE. Verify AGE.
 
@@ -163,8 +224,9 @@ that issued it, including us.
 ## Layout
 
 - `packages/receipts`: canonical JSON, keys, signatures, receipts, Merkle roots
-- `packages/cli`: `agectl`, with `verify`, `identity`, and `emit`
+- `packages/cli`: `agectl`, with `verify`, `identity`, `emit`, and `log`
 - `docs/protocol`: the specification, the interop vector, and a second verifier
+- `docs/conventions.md`: where receipts live in git, and how they chain
 
 ## Develop
 
@@ -207,7 +269,9 @@ publishing. From 0.1.1 both packages carry an npm provenance attestation tying
 them to that workflow run; 0.1.0 does not, because `pnpm publish` ignored the
 flag without a word.
 
-The registry service is next.
+Next: who owns an agent, proven by a domain or a GitHub account the owner
+already controls; then the `post-commit` hook; then the registry, which adds
+time ("this receipt existed by then").
 
 ## License
 

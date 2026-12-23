@@ -3,6 +3,7 @@ import {
   type Check, type CheckStatus, type PublicJwk, type Receipt, type RootDocument, type RootProof,
 } from '@ageprotocol/receipts';
 import { type CommitFacts } from './emit.ts';
+import { NOTES_REF, parseLines, previousOf } from './chain.ts';
 
 export interface VerifyIo {
   readFile(path: string): Promise<string>;
@@ -11,18 +12,26 @@ export interface VerifyIo {
   // Given a repository, the checkable facts about a commit, or undefined when
   // this verifier cannot gather them.
   gitFacts?(repo: string, commit: string): Promise<CommitFacts | undefined>;
+  // The full hash a ref names, or undefined when it names no commit.
+  gitResolve?(repo: string, ref: string): Promise<string | undefined>;
+  // The text of the AGE note on a commit, or undefined when there is none.
+  gitNote?(repo: string, commit: string): Promise<string | undefined>;
   stdout(line: string): void;
   stderr(line: string): void;
 }
 
-export const VERIFY_USAGE =
-  'usage: agectl verify <receipt.json> [--jwks <file or url>] [--repo <path>] [--root <root.json> --proof <proof.json>] [--offline] [--json]';
+export const VERIFY_USAGE = [
+  'usage: agectl verify <receipt.json> [--jwks <file or url>] [--repo <path>] [--root <root.json> --proof <proof.json>] [--offline] [--json]',
+  '       agectl verify --commit <ref> [--repo <path>] [--jwks <file or url>] [--offline] [--json]',
+].join('\n');
 
-const VALUE_FLAGS = ['jwks', 'repo', 'root', 'proof'];
+const VALUE_FLAGS = ['jwks', 'repo', 'root', 'proof', 'commit'];
 const BOOLEAN_FLAGS = ['offline', 'json'];
 
 interface ParsedArgs {
-  receipt: string;
+  // Exactly one of these: a receipt file, or a commit whose note holds receipts.
+  receipt?: string;
+  commit?: string;
   jwks?: string;
   repo?: string;
   root?: string;
@@ -52,10 +61,21 @@ function parseArgs(args: string[]): ParsedArgs | string {
     values[name] = value;
     i += 1;
   }
-  if (positional.length !== 1) return 'expected exactly one receipt file';
+  if (values.commit !== undefined) {
+    if (positional.length !== 0) return 'give a receipt file or --commit, not both';
+    // A ref reaches git as an argument, and one starting with - would be read
+    // as an option.
+    if (values.commit.startsWith('-')) return 'a commit ref cannot start with -';
+    // A proof belongs to one receipt and a note can hold several, so applying
+    // one proof to all of them would fail the others for nothing.
+    if (values.root !== undefined || values.proof !== undefined) return '--root and --proof check one receipt file; they do not combine with --commit';
+  } else if (positional.length !== 1) {
+    return 'expected exactly one receipt file';
+  }
   if ((values.root && !values.proof) || (values.proof && !values.root)) return '--root and --proof must be given together';
   return {
-    receipt: positional[0] as string,
+    receipt: positional[0],
+    commit: values.commit,
     jwks: values.jwks,
     repo: values.repo,
     root: values.root,
@@ -141,6 +161,8 @@ function sanitized(io: VerifyIo): VerifyIo {
     fetchText: (url) => io.fetchText(url),
     gitCommitExists: (repo, commit) => io.gitCommitExists(repo, commit),
     gitFacts: io.gitFacts?.bind(io),
+    gitResolve: io.gitResolve?.bind(io),
+    gitNote: io.gitNote?.bind(io),
     stdout: (line) => io.stdout(strip(line)),
     stderr: (line) => io.stderr(strip(line)),
   };
@@ -164,9 +186,12 @@ async function readJson(io: VerifyIo, location: string): Promise<unknown> {
 }
 
 async function readInputs(parsed: ParsedArgs, io: VerifyIo): Promise<Inputs> {
-  const rawReceipt = await readJson(io, parsed.receipt);
+  const rawReceipt = await readJson(io, parsed.receipt as string);
   reject(receiptProblem(rawReceipt));
-  const receipt = rawReceipt as Receipt;
+  return readKeys(rawReceipt as Receipt, parsed, io);
+}
+
+async function readKeys(receipt: Receipt, parsed: ParsedArgs, io: VerifyIo): Promise<Inputs> {
 
   // Every registry entry has to be checked, so every registry's key has to be
   // available. Loading only the first one made a receipt countersigned by two
@@ -262,6 +287,31 @@ async function commitBinding(receipt: Receipt, repo: string | undefined, io: Ver
   return { name, status: 'pass', detail: `${commit.slice(0, 7)} in ${repo}, ${facts.files_changed} files confirmed` };
 }
 
+// Only for a receipt read from a commit's note. A note can be copied onto any
+// commit, so a receipt found there proves nothing about that commit unless it
+// is the commit the receipt describes.
+function attachment(receipt: Receipt, commit: string): Check {
+  const name = 'attachment';
+  const action: unknown = (receipt as { action?: unknown }).action;
+  if (!isObject(action) || action.type !== 'git.commit') {
+    return { name, status: 'fail', detail: `attached to ${commit.slice(0, 7)}, but does not describe a commit` };
+  }
+  if (action.commit !== commit) {
+    return { name, status: 'fail', detail: `describes ${String(action.commit).slice(0, 7)}, but is attached to ${commit.slice(0, 7)}` };
+  }
+  return { name, status: 'pass', detail: `${commit.slice(0, 7)}, the commit it describes` };
+}
+
+// Reported, not judged: one receipt cannot show that the receipt it names
+// exists or came first. agectl log walks the chain. A link that breaks the
+// convention is a false statement about the receipt's own history and fails.
+function previousLink(receipt: Receipt): Check | undefined {
+  const link = previousOf(receipt);
+  if (link.problem !== undefined) return { name: 'previous_receipt', status: 'fail', detail: link.problem };
+  if (link.digest === undefined) return undefined;
+  return { name: 'previous_receipt', status: 'skip', detail: `follows ${link.digest}, not walked here` };
+}
+
 function rootInclusion(receipt: Receipt, root: RootDocument, proof: RootProof, keys: Map<string, PublicJwk>): Check {
   const name = 'root_inclusion';
   if (!verifyRoot(root, keys)) return { name, status: 'fail', detail: 'root signature does not verify' };
@@ -275,6 +325,8 @@ const LABELS: Record<string, string> = {
   agent_identity: 'Agent identity',
   registry_signature: 'Registry signature',
   commit_binding: 'Commit binding',
+  attachment: 'Attached to',
+  previous_receipt: 'Previous receipt',
   root_inclusion: 'Root inclusion',
 };
 
@@ -297,14 +349,22 @@ function render(check: Check): string {
   return `${MARKERS[check.status]} ${labelOf(check).padEnd(23)}${check.detail}`;
 }
 
-async function runChecks(parsed: ParsedArgs, inputs: Inputs, io: VerifyIo): Promise<number> {
+async function checksFor(inputs: Inputs, repo: string | undefined, io: VerifyIo, attachedTo?: string): Promise<Check[]> {
   const keys = keyMapFromJwks(inputs.registryKeys);
   const result = verifyReceipt(inputs.receipt, { registryKeys: keys });
   const checks: Check[] = [...result.checks];
-  checks.push(await commitBinding(inputs.receipt, parsed.repo, io));
+  checks.push(await commitBinding(inputs.receipt, repo, io));
+  if (attachedTo !== undefined) checks.push(attachment(inputs.receipt, attachedTo));
+  const link = previousLink(inputs.receipt);
+  if (link !== undefined) checks.push(link);
   if (inputs.root !== undefined && inputs.proof !== undefined) {
     checks.push(rootInclusion(inputs.receipt, inputs.root, inputs.proof, keys));
   }
+  return checks;
+}
+
+async function runChecks(parsed: ParsedArgs, inputs: Inputs, io: VerifyIo): Promise<number> {
+  const checks = await checksFor(inputs, parsed.repo, io);
   const ok = checks.every((check) => check.status !== 'fail');
 
   if (parsed.json) {
@@ -316,6 +376,82 @@ async function runChecks(parsed: ParsedArgs, inputs: Inputs, io: VerifyIo): Prom
   return ok ? 0 : 1;
 }
 
+interface NoteResult {
+  ok: boolean;
+  receipt?: string;
+  agent?: string;
+  key_source?: string;
+  line: number;
+  problem?: string;
+  checks: Check[];
+}
+
+// Every line of the note is answered for. One that is not a receipt fails
+// rather than being skipped, or a note could carry a forged entry beside a
+// good one and the commit would still read as verified.
+async function runCommit(parsed: ParsedArgs, io: VerifyIo): Promise<number> {
+  const repo = parsed.repo ?? '.';
+  const ref = parsed.commit as string;
+  if (io.gitResolve === undefined || io.gitNote === undefined) {
+    io.stderr('this verifier cannot read git notes');
+    return 2;
+  }
+  const commit = await io.gitResolve(repo, ref);
+  if (commit === undefined || !COMMIT_HASH.test(commit)) {
+    io.stderr(`cannot read input: ${ref} is not a commit in ${repo}`);
+    return 2;
+  }
+  const note = await io.gitNote(repo, commit);
+  const lines = note === undefined ? [] : parseLines(note);
+  if (lines.length === 0) {
+    io.stderr(`No AGE receipt on ${commit.slice(0, 7)} in ${repo === '.' ? 'this repository' : repo}.`);
+    io.stderr(`If the repository was cloned, fetch the receipts first: git fetch origin ${NOTES_REF}:${NOTES_REF}`);
+    return 1;
+  }
+
+  const results: NoteResult[] = [];
+  for (const line of lines) {
+    const problem = line.error ?? receiptProblem(line.value);
+    if (problem !== undefined) {
+      results.push({ ok: false, line: line.number, problem: `line ${line.number} is not a receipt: ${problem}`, checks: [] });
+      continue;
+    }
+    const receipt = line.value as Receipt;
+    let inputs: Inputs;
+    try {
+      inputs = await readKeys(receipt, parsed, io);
+    } catch (error) {
+      results.push({ ok: false, receipt: receipt.id, agent: receipt.agent, line: line.number, problem: `cannot read its registry key: ${messageOf(error)}`, checks: [] });
+      continue;
+    }
+    const checks = await checksFor(inputs, repo, io, commit);
+    results.push({
+      ok: checks.every((check) => check.status !== 'fail'),
+      receipt: receipt.id, agent: receipt.agent, key_source: inputs.keySource, line: line.number, checks,
+    });
+  }
+  const ok = results.every((result) => result.ok);
+  const failed = results.filter((result) => !result.ok).length;
+
+  if (parsed.json) {
+    io.stdout(JSON.stringify({ ok, commit, receipts: results }, null, 2));
+    return ok ? 0 : 1;
+  }
+  const count = `${results.length} receipt${results.length === 1 ? '' : 's'}`;
+  io.stdout(`Commit ${commit.slice(0, 7)}: ${count} in ${NOTES_REF}`);
+  results.forEach((result, index) => {
+    io.stdout('');
+    if (results.length > 1) io.stdout(`Receipt ${index + 1} of ${results.length}`);
+    if (result.problem !== undefined) io.stdout(`${MARKERS.fail} ${result.problem}`);
+    for (const check of result.checks) io.stdout(render(check));
+    if (results.length > 1) io.stdout(result.ok ? 'VERIFIED' : 'FAILED');
+  });
+  io.stdout('');
+  if (results.length === 1) io.stdout(ok ? 'VERIFIED' : 'FAILED');
+  else io.stdout(ok ? `VERIFIED  all ${results.length} receipts` : `FAILED  ${failed} of ${results.length} receipts`);
+  return ok ? 0 : 1;
+}
+
 export async function runVerify(args: string[], rawIo: VerifyIo): Promise<number> {
   const io = sanitized(rawIo);
   const parsed = parseArgs(args);
@@ -323,6 +459,15 @@ export async function runVerify(args: string[], rawIo: VerifyIo): Promise<number
     io.stderr(parsed);
     io.stderr(VERIFY_USAGE);
     return 2;
+  }
+
+  if (parsed.commit !== undefined) {
+    try {
+      return await runCommit(parsed, io);
+    } catch (error) {
+      io.stderr(`internal error: ${messageOf(error)}`);
+      return 2;
+    }
   }
 
   let inputs: Inputs;

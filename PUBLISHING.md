@@ -1,69 +1,87 @@
 # Publishing
 
-Nothing here has been published. There is no git remote, the npm scope
-`@ageprotocol` is unclaimed, and no registry is deployed. This file is the
-checklist for the day that changes, written down because two of these steps
-are invisible until they fail.
+Both packages are on npm: `@ageprotocol/receipts` and `@ageprotocol/cli`.
+Releases are built and **staged** by `.github/workflows/publish.yml`, then
+approved by a maintainer with 2FA. Nothing in CI can make a version live on
+its own, and there is no npm token anywhere.
 
-## Before the first publish
+## Releasing
 
-1. ~~**Create the public repository and push.**~~ Done:
-   https://github.com/HS0055/AGEPROTOCOL. Both manifests carry `repository`,
-   `homepage`, and `bugs`, which npm provenance requires.
+1. **Bump the version** of each package that changed. A version cannot be
+   reused once it is taken, staged or published. A package whose version is
+   already live is skipped, so a release that changes one package does not
+   need the other bumped.
+2. **Merge to `main`** with CI green.
+3. **Create a GitHub release** tagged `vX.Y.Z`. That runs the publish
+   workflow: the full suite, a receipt verified from the packed tarballs
+   installed the way a user would, and then `npm stage publish` of those same
+   tarballs.
+4. **Approve on npmjs.com.** Open **Staged Packages**, check each staged
+   version's name, version and SHASUM, and approve it; npm asks for 2FA.
+   Reject discards a staged version and nothing is published. Approve
+   `@ageprotocol/receipts` before `@ageprotocol/cli` when both are staged,
+   since the CLI depends on it.
+5. **Check it from nowhere** (below).
 
-2. **Claim the npm scope** `@ageprotocol`. Both packages already carry
-   `"publishConfig": { "access": "public" }`; a scoped package publishes
-   restricted by default and the first publish is otherwise refused.
+To rehearse without uploading anything, run the workflow manually with
+`dry_run` left true.
 
-3. **Check the version.** Both packages are `0.1.0`. A version cannot be
-   republished once it is taken.
+## Why it works this way
 
-## Publishing
+**Trusted publishing, not a token.** The workflow authenticates with GitHub's
+OIDC token, which proves which repository and workflow is asking. npm accepts
+it because each package names a trusted publisher on npmjs.com (Settings →
+Trusted Publisher): user `HS0055`, repository `AGEPROTOCOL`, workflow
+`publish.yml`, with direct `npm publish` left off so CI can only stage. A token
+can leak, expire, or be saved empty without anyone noticing until a release
+fails at its last step; this has none of those failure modes.
 
-**Publishing happens in CI, not on a laptop.** npm will only attest provenance
-for a build it can witness, using an OIDC token that exists only inside a
-supported CI run. A package published from a workstation cannot gain
-provenance later.
+**Staging is the test.** `npm publish --dry-run` never logs in, so it cannot
+show that publishing would work. A staged upload is the real authenticated
+upload of the real bytes, and it is not public until someone approves it.
 
-So: create a GitHub release, and `.github/workflows/publish.yml` runs the full
-suite, verifies a receipt from the packed tarballs, and then publishes both
-packages with `--provenance --access public`. It needs one repository secret,
-`NPM_TOKEN`, an npm automation token.
+**Provenance is automatic** for a trusted publish from a public repository,
+so there is no `--provenance` flag to forget. It can only be produced inside a
+supported CI run; a version published from a laptop can never gain one.
 
-To rehearse without publishing, run the workflow manually with `dry_run` left
-true.
+**npm, never pnpm, for anything that reaches the registry.** pnpm implements
+neither provenance nor staging, and it ignored `--provenance` silently, which
+is how 0.1.0 shipped without an attestation.
 
-`pnpm release` remains for a local publish without provenance. Prefer the
-workflow.
+**Pack once, ship those bytes.** The workflow packs each package once with
+pnpm, which rewrites `workspace:*` to a real version, refuses any tarball that
+still declares `workspace:`, installs the tarballs with npm and verifies a
+receipt through them, and then stages exactly those files. cli 0.1.1 was
+published from a different artifact than the one tested, declared
+`"@ageprotocol/receipts": "workspace:*"`, and could not be installed by anyone;
+it is deprecated.
 
-**Publish with `npm publish`, never `pnpm publish`.** pnpm does not implement
-provenance and ignores `--provenance` silently, which is how v0.1.0 shipped
-without an attestation. A published version cannot gain one afterwards.
-Each package also builds on `prepack`, because `dist/` is gitignored: without
-that hook the published tarball would contain a `bin` script importing a
-`dist/index.js` that was never built. That failure is invisible to a local
-`pnpm pack` run after a build, so verify it the way CI does:
+**`dist/` is built on `prepack`**, because it is gitignored. Without that hook
+the tarball would contain a `bin` script importing a `dist/index.js` that was
+never built, which a local `pnpm pack` after a build would never show.
 
-```
-git clone <repo> /tmp/check && cd /tmp/check && pnpm install
-cd packages/cli && npm pack --dry-run     # expect 8 files, including dist/
-cd ../receipts && npm pack --dry-run      # expect 15 files
-```
+**No dependency cache in the release job.** A release build must not restore
+anything another workflow run could have written.
 
 ## After publishing
 
-Confirm the thing the README promises actually works, from a directory that
-has never seen this repository:
+Confirm what the README promises, from a directory that has never seen this
+repository:
 
 ```
 cd $(mktemp -d)
-npx @ageprotocol/cli verify receipt.json --jwks age-jwks.json
+curl -fsSO https://raw.githubusercontent.com/HS0055/AGEPROTOCOL/main/docs/protocol/receipt.json
+curl -fsSO https://raw.githubusercontent.com/HS0055/AGEPROTOCOL/main/docs/protocol/age-jwks.json
+npx @ageprotocol/cli@X.Y.Z verify receipt.json --jwks age-jwks.json
 ```
+
+The registry view can lag a publish by about a minute, so a 404 straight after
+approving is propagation, not failure.
 
 ## Not yet true
 
-The README shows `npx @ageprotocol/cli verify receipt.json --jwks ...` with an
-explicit key file. The flagless form, where the verifier follows the `jwks`
-hint inside the receipt, needs a deployed registry serving
+The flagless `verify`, where the verifier follows the `jwks` hint inside a
+registered receipt, needs a deployed registry serving
 `/.well-known/age-jwks.json`. Until then the hint in the example receipt names
-a host that does not resolve.
+a host that does not resolve, and `--jwks` is required for a registered
+receipt.
