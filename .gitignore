@@ -4,3 +4,10 @@ node_modules/
 .pnpm-store/
 dist/
 __pycache__/
+
+# Tool-call logs that the protect-mcp and review-agent-governance Claude Code
+# plugins write into whatever directory they run in. They are not AGE
+# receipts. The patterns name the files exactly: a bare receipts/ would also
+# match packages/receipts, the library itself.
+**/receipts/receipts.jsonl
+**/review-receipts/receipts.jsonl
